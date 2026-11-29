@@ -70,11 +70,13 @@ def telegram(method, payload, retry=True):
     return result['result']
 
 
-def send(text):
+def send(text, url=None):
     # Do not automatically retry sends: a timeout can occur after delivery.
-    telegram('sendMessage', {'chat_id': required('TELEGRAM_CHAT_ID'),
-                            'text': text[:4000],
-                            'link_preview_options': {'is_disabled': True}}, retry=False)
+    payload = {'chat_id': required('TELEGRAM_CHAT_ID'), 'text': text[:4000],
+               'link_preview_options': {'is_disabled': True}}
+    if url:
+        payload['reply_markup'] = {'inline_keyboard': [[{'text': 'Open listing', 'url': url}]]}
+    telegram('sendMessage', payload, retry=False)
     time.sleep(0.1)
 
 
@@ -146,7 +148,18 @@ def classify(item, config):
         reasons.append('book watchlist match')
     if clothing_lead and not geo:
         reasons.append('regional clothing lead; Libya unconfirmed')
+    kind = next((name for name in ['clothing', 'watches', 'vinyl', 'maps', 'books']
+                 if name in groups), 'vintage')
+    if watched:
+        kind = 'books'
+    elif clothing_lead:
+        kind = 'clothing'
+    labels = {'clothing': 'Clothing', 'watches': 'Watch', 'vinyl': 'Vinyl',
+              'maps': 'Map', 'books': 'Book', 'vintage': 'Vintage Object'}
+    description = ('Regional clothing; Libyan origin unconfirmed.' if clothing_lead and not geo
+                   else ('Book watchlist match.' if watched else f'Libya-related {labels[kind].lower()} listing.'))
     return {'score': 5 if watched else (4 if geo and groups else 2),
+            'type': labels[kind], 'description': description,
             'reason': '; '.join(reasons)}
 
 
@@ -160,23 +173,50 @@ def identity(item):
 
 
 def record(item, marketplace, result):
-    price = item.get('price') or item.get('currentBidPrice') or {}
     url = item.get('itemWebUrl', '')
     host = (urlparse(url).hostname or '').lower()
     if not host.startswith('www.ebay.') and not host.startswith('ebay.'):
         url = ''
     return {'title': item.get('title', '')[:250], 'url': url,
             'seller_ref': item.get('seller_ref'),
-            'price': f"{price.get('value', '?')} {price.get('currency', '')}",
             'country': item.get('itemLocation', {}).get('country', '?'),
-            'marketplace': marketplace, 'formats': ', '.join(item.get('buyingOptions', [])),
-            'end': item.get('itemEndDate', ''), **result}
+            'score': result['score'], 'type': result.get('type', 'Vintage Object'),
+            'description': result.get('description', 'Libya-related collectible listing.')}
 
 
 def message(item):
-    return (f"{item['title']}\n{item['price']} | seller country: {item['country']} | {item['marketplace']}\n"
-            f"{item['formats']}" + (f" | ends: {item['end']}" if item['end'] else '') +
-            f"\nWhy flagged: {item['reason']}\nShipping/forwarding and origin need review.\n{item['url']}")
+    countries = {'?': 'Unknown', 'US': 'United States', 'IT': 'Italy', 'DE': 'Germany', 'FR': 'France',
+                 'GB': 'United Kingdom', 'ES': 'Spain', 'CA': 'Canada', 'AU': 'Australia',
+                 'LY': 'Libya', 'NL': 'Netherlands', 'BE': 'Belgium', 'AT': 'Austria',
+                 'CH': 'Switzerland', 'TR': 'Turkey', 'GR': 'Greece', 'MT': 'Malta',
+                 'PT': 'Portugal', 'PL': 'Poland', 'TN': 'Tunisia', 'EG': 'Egypt'}
+    clean = lambda value: ' '.join(str(value).split())
+    country = countries.get(item.get('country'), item.get('country') or 'Unknown')
+    return (f"Type: {clean(item['type'])}\nTitle: {clean(item['title'])}\n"
+            f"Brief Description: {clean(item['description'])}\nCountry: {clean(country)}")
+
+
+def clean_pending(state, config):
+    # Migrate the old digest queue: previously sent records must never be sent again.
+    for key, item in list(state['pending'].items()):
+        if item.get('instant_sent') or item.get('delivery_attempted'):
+            del state['pending'][key]
+            continue
+        result = classify({'title': item.get('title', '')}, config)
+        if result is None:
+            del state['pending'][key]
+            continue
+        item.update({name: result[name] for name in ['score', 'type', 'description']})
+        for name in ['instant_sent', 'reason', 'price', 'marketplace', 'formats', 'end', 'discovered']:
+            item.pop(name, None)
+
+
+def deliver_once(state, key):
+    # Persist the delivery claim BEFORE Telegram. A crash or ambiguous timeout
+    # may miss a message, but cannot cause the same listing to be sent again.
+    item = state['pending'].pop(key)
+    save_state(state)
+    send(message(item), url=item.get('url'))
 
 
 def ebay_token():
@@ -228,6 +268,7 @@ def scan(state, config):
                     candidate = record(item, market, result)
                     if key not in found or candidate['score'] > found[key]['score']:
                         found[key] = candidate
+    clean_pending(state, config)
     now = datetime.now(timezone.utc).isoformat()
     if not state['seeded']:
         state['seen'].update({key: now for key in found})
@@ -240,18 +281,16 @@ def scan(state, config):
     for key, item in found.items():
         if key not in state['seen']:
             state['seen'][key] = now
-            state['pending'][key] = {**item, 'discovered': now, 'instant_sent': False}
+            state['pending'][key] = item
     save_state(state)
     if BRIDGE:
         state.update(load_state())
     delivered = 0
-    for item in state['pending'].values():
-        if item['score'] >= config['instant_threshold'] and not item['instant_sent']:
+    for key, item in list(state['pending'].items()):
+        if item['score'] >= config['instant_threshold']:
             if delivered >= config['max_instant_per_run']:
                 break
-            send('New Libyan collectibles lead\n\n' + message(item))
-            item['instant_sent'] = True
-            save_state(state)
+            deliver_once(state, key)
             delivered += 1
     print(f'Scan complete: {len(found)} matches; {delivered} instant alerts delivered.')
 
@@ -263,21 +302,17 @@ def digest(state, config, force=False):
     day = local.date().isoformat()
     if not force and (local.hour < config['digest_hour'] or state.get('last_digest') == day):
         return
-    eligible = [(key, item) for key, item in state['pending'].items()
-                if item['score'] < config['instant_threshold'] or item['instant_sent']]
-    if not eligible:
-        send('Daily Libyan collectibles digest: no new matches awaiting summary.')
-    # One message per item allows saving progress after each successful send.
-    # A mid-digest failure retries only the remaining items on the next run.
-    for key, item in eligible[:config['max_digest_per_run']]:
-        label = ' (previously alerted)' if item['instant_sent'] else ''
-        send('Daily Libyan collectibles digest' + label + '\n\n' + message(item))
-        del state['pending'][key]
-        save_state(state)
+    clean_pending(state, config)
+    eligible = [key for key, item in state['pending'].items()
+                if item['score'] < config['instant_threshold']]
+    # The daily queue contains only lower-confidence listings never alerted before.
+    # Stay silent when it is empty.
+    for key in eligible[:config['max_digest_per_run']]:
+        deliver_once(state, key)
     if len(eligible) <= config['max_digest_per_run']:
         state['last_digest'] = day
     save_state(state)
-    print('Digest processing complete.')
+    print('Daily queue processing complete.')
 
 
 def main():
@@ -314,4 +349,3 @@ if __name__ == '__main__':
     except BotError as exc:
         print(f'ERROR: {exc}', file=sys.stderr)
         sys.exit(1)
-

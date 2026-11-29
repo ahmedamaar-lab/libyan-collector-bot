@@ -1,6 +1,6 @@
 # Libyan Collector Bot
 
-Python scanner for Libyan clothing, watches, vinyl, books, maps and vintage objects across eBay US, Italy, Germany, France, UK and Spain. Telegram delivers stronger leads individually and uncertain regional clothing in a daily digest. Stamps and desert glass are excluded. Discovery does not establish authenticity or provenance.
+Python scanner for Libyan clothing, watches, vinyl, books, maps and vintage objects across eBay US, Italy, Germany, France, UK and Spain. Telegram delivers stronger leads individually and uncertain regional clothing in a daily queue, once per listing. Alerts use Type, Title, Brief Description, and Country, with an Open listing button. Stamps, desert glass, medals, badges, photographs and postcards are excluded. Discovery does not establish authenticity or provenance.
 
 ## Run
 
@@ -9,7 +9,7 @@ The first successful scan records existing listings as a baseline and sends a Te
 
 GitHub needs only `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` repository secrets. Cloudflare stores `EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET` and `EBAY_VERIFICATION_TOKEN`. The workflow authenticates to Cloudflare with GitHub OIDC; no shared bridge secret or eBay credentials are copied to GitHub. Only the main-branch collector workflow in this repository is accepted.
 
-For hourly runs, set the Actions repository variable `ENABLE_EBAY` to `true` after the first live scan succeeds. Set it to `false` to pause. Runs are hourly at minute 17; GitHub schedules may be delayed. The digest runs on the first scan at/after 8 a.m. America/Chicago. Manual mode `digest` sends pending summaries. `test` tests Telegram alone; `chat-id` finds the chat ID after sending the bot a fresh message.
+For hourly runs, set the Actions repository variable `ENABLE_EBAY` to `true` after the first live scan succeeds. Set it to `false` to pause. Runs are hourly at minute 17; GitHub schedules may be delayed. The digest runs on the first scan at/after 8 a.m. America/Chicago. Manual mode `digest` processes only listings not previously alerted. Empty daily queues are silent. `test` tests Telegram alone; `chat-id` finds the chat ID after sending the bot a fresh message.
 
 [Run workflow](https://github.com/ahmedamaar-lab/libyan-collector-bot/actions/workflows/collector.yml) · [Actions variables](https://github.com/ahmedamaar-lab/libyan-collector-bot/settings/variables/actions)
 
@@ -25,7 +25,7 @@ Cloudflare source: `cloudflare/worker.mjs` and `cloudflare/collector.mjs`. Deplo
 
 Edit `config.json` for keywords, marketplaces, exclusion terms and `book_watchlist`. Broad queries use up to two pages of 100 results; page-cap warnings indicate missed additional results. Seven queries over six marketplaces use up to 84 search calls per scan. No US-only shipping filter is applied; marketplace visibility still varies. Review shipping/forwarding and origin for each lead.
 
-Individual alerts are capped at 15 per run; digest entries at 30. Excess remains queued. Telegram send timeouts can cause a duplicate after delivery. Failed state saves stop the run instead of overwriting concurrent changes. If repeated deletion notices interrupt a run, retry it after checking Worker logs.
+Individual alerts are capped at 15 per run; digest entries at 30. Excess remains queued. Each listing is claimed in durable state before Telegram delivery and removed from the queue. It is never repeated in the daily queue. An ambiguous timeout or crash after the claim can lose that alert; the bot favors avoiding duplicates over retrying it. Only listing IDs and discovery timestamps remain after delivery. Failed state saves stop the run instead of overwriting concurrent changes. If repeated deletion notices interrupt a run, retry it after checking Worker logs.
 
 ## Checks
 
